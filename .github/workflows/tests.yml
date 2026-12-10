@@ -12,9 +12,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
         python: ["3.10", "3.11", "3.12", "3.13"]
         include:
+          - os: macos-15-intel
+            python: "3.12"
+
+          - os: macos-latest
+            python: "3.12"
+
           - os: ubuntu-latest
             python: "3.10"
             pins: "numpy==1.24.* scipy==1.10.*"
