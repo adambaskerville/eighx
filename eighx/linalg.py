@@ -45,7 +45,7 @@ def _arg(M, name, ndim=2):
         if M.ndim != ndim:
             raise ValueError(f"{name} must have {ndim} dimension(s), got shape {M.shape}")
         try:
-            P = asexpansion(M) if M.dtype == object else M.astype(np.float64)[None]
+            P = asexpansion(M)
         except (ValueError, TypeError, OverflowError, ArithmeticError) as e:
             raise ValueError(f"{name} contains a value that is not a finite real number ({e})") from None
     if 0 in P.shape[1:]:
@@ -66,19 +66,30 @@ def _symmetric(P, name):
     return P
 
 
-def _bits(bits):
-    if not float(bits).is_integer() or bits < 1:
-        raise ValueError(f"bits must be a positive integer, got {bits!r}")
-    return int(bits)
+def _positive_int(v, name):
+    if not float(v).is_integer() or v < 1:
+        raise ValueError(f"{name} must be a positive integer, got {v!r}")
+    return int(v)
 
 
 def _t(X):
     return X.transpose(0, 2, 1)                      # a view: _mm cuts it into fresh digit arrays anyway
 
 
+def _norm(M):
+    """Frobenius norm, taken on a power-of-two scaled copy: NumPy squares the entries as they are, which overflows
+    beyond ~1e154."""
+    e = np.frexp(np.abs(M).max())[1]
+    return np.ldexp(np.linalg.norm(np.ldexp(M, -e)), e)
+
+
 def _log2_kappa(B0, W0):
     """~log2 kappa(B) from ||B|| ||W||^2 (Frobenius: a cheap upper estimate, only used to pick precision)."""
-    return int(np.ceil(np.log2(np.linalg.norm(B0) * np.linalg.norm(W0) ** 2))) + 1
+    return int(np.ceil(np.log2(_norm(B0)) + 2 * np.log2(_norm(W0)))) + 1
+
+
+def _singular(name, kbits):
+    return ValueError(f"{name} is singular, or too ill-conditioned for float64 expansions (kappa({name}) > 2^{kbits})")
 
 
 def _whiten(B, bits: int = 106, maxit: int = 100, name: str = "B"):
@@ -98,8 +109,11 @@ def _whiten(B, bits: int = 106, maxit: int = 100, name: str = "B"):
     W, kbits, prev = I[None], 0, np.inf
     for _ in range(maxit):
         gb = bits + kbits + 32
-        D = renorm(np.concatenate([_mm(_t(W), _mm(Bs, W, gb), gb), -I[None]]), 1)[0]   # W^T Bs W - I
+        with np.errstate(over="ignore", invalid="ignore"):            # W ~ sqrt(kappa) may outgrow float64
+            D = renorm(np.concatenate([_mm(_t(W), _mm(Bs, W, gb), gb), -I[None]]), 1)[0]   # W^T Bs W - I
         off = np.abs(D).max()
+        if not np.isfinite(off):
+            raise _singular(name, kbits)
         if off < 64 * n * _U or (off < 1e-8 and off > prev / 4):      # float64 level reached, or stagnating
             return W * s[None, :, None], kbits
         prev = off
@@ -113,7 +127,10 @@ def _whiten(B, bits: int = 106, maxit: int = 100, name: str = "B"):
                 R = cholesky(C + 4 * n * _U * np.abs(np.diag(C)).max() * I)
             except LinAlgError:
                 raise ValueError(f"{name} is not positive definite (Cholesky fails even with a shift)") from None
-        W = _mm(W, solve_triangular(R, I)[None], gb)
+        with np.errstate(over="ignore", invalid="ignore"):
+            W = _mm(W, solve_triangular(R, I)[None], gb)
+        if not np.isfinite(W[0]).all():
+            raise _singular(name, kbits)
         kbits = max(kbits, _log2_kappa(Bs[0], W[0]))
     raise ConvergenceError(f"whiten did not converge in {maxit} iterations (||W^T B W - I|| = {off:.1e})")
 
@@ -165,7 +182,7 @@ def eigh(A, B=None, bits: int = 106, maxit: int = 30, strict: bool = True):
         B = _symmetric(_arg(B, "B"), "B")
         if B.shape[1:] != A.shape[1:]:
             raise ValueError(f"A and B must have the same shape, got {A.shape[1:]} and {B.shape[1:]}")
-    lam, X = _eigh(A, B, _bits(bits), maxit, strict)
+    lam, X = _eigh(A, B, _positive_int(bits, "bits"), _positive_int(maxit, "maxit"), strict)
     return Expansion(lam), Expansion(X)
 
 
@@ -208,7 +225,7 @@ def _eigh(A, B, bits, maxit, strict):
         # refined (R/2); _rotate_clusters then splits clusters that are resolvable at the target precision.
         lmax = np.abs(lf).max()
         floor = 2.0 ** -bits * lmax
-        omega = max(2 * (np.linalg.norm(S[0] - np.diag(lf)) + lmax * np.linalg.norm(R)), floor)
+        omega = max(2 * (_norm(S[0] - np.diag(lf)) + lmax * np.linalg.norm(R)), floor)
         # gaps from the high-precision eigenvalues: float64 ones are off by an ulp when eigenvalues agree to
         # more than 16 digits, which ruins F / gap. Two components give relative accuracy ~u + u^2 lmax/|gap|;
         # pairs closer than 2^-40 lmax get the exact difference (a full (L, n, n) difference costs 2L planes)
@@ -261,7 +278,7 @@ def solve(A, b, bits: int = 106, maxit: int = 30, strict: bool = True):
     with residuals formed at bits + log2 kappa(A) gains ~13 digits per step. Returns an Expansion.
     """
     A = _symmetric(_arg(A, "A"), "A")
-    bits = _bits(bits)
+    bits, maxit = _positive_int(bits, "bits"), _positive_int(maxit, "maxit")
     vector = np.ndim(b.parts if isinstance(b, Expansion) else np.asarray(b)) - isinstance(b, Expansion) == 1
     bp = _arg(b, "b", 1 if vector else 2)
     if vector:
@@ -301,7 +318,7 @@ def solve(A, b, bits: int = 106, maxit: int = 30, strict: bool = True):
 def whiten(B, bits: int = 106):
     """W with W^T B W = I to about float64 accuracy, for B symmetric positive definite of any condition number,
     and an estimate of log2 kappa(B). Returns (Expansion, int)."""
-    W, kbits = _whiten(_symmetric(_arg(B, "B"), "B"), _bits(bits))
+    W, kbits = _whiten(_symmetric(_arg(B, "B"), "B"), _positive_int(bits, "bits"))
     return Expansion(W), kbits
 
 
@@ -310,4 +327,4 @@ def matmul(A, B, bits: int = 106):
     A, B = _arg(A, "A"), _arg(B, "B")
     if A.shape[2] != B.shape[1]:
         raise ValueError(f"shapes {A.shape[1:]} and {B.shape[1:]} do not align")
-    return Expansion(_mm(A, B, _bits(bits)))
+    return Expansion(_mm(A, B, _positive_int(bits, "bits")))

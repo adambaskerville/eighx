@@ -9,7 +9,7 @@ from scipy.linalg import hadamard
 
 import eighx
 from eighx.core import renorm
-from eighx.testing import exact_pencil, gauss_pencil
+from eighx.testing import exact_pencil, exact_standard, gauss_pencil
 
 mpmath.mp.prec = 600
 
@@ -72,6 +72,18 @@ def test_exact_inputs_of_every_kind():
             if e.denominator & (e.denominator - 1) == 0 and abs(e) > Fraction(1, 2 ** 900):
                 assert g == e                                  # binary fractions that fit are exact
         assert (np.abs(got.parts[1:]).sum(axis=0) <= 2.0 ** -50 * np.abs(got.parts[0])).all()
+
+
+def test_wide_integer_and_long_double_arrays():
+    # int64 beyond 2^53 (what NumPy makes of a list of such Python ints) and long double are wider than float64:
+    # rounding them would break "inputs are taken as exact"
+    big = 2 ** 60 + 1
+    assert eighx.eigh([[big, 0], [0, 1]])[0].to_fraction()[1] == big
+    vals = np.array([2 ** 63 - 1, -2 ** 63 + 1, 3], dtype=np.int64)
+    assert eighx.Expansion.from_exact(vals).to_fraction().tolist() == vals.tolist()
+    assert eighx.Expansion.from_exact(np.array([2 ** 64 - 1], dtype=np.uint64)).to_fraction()[0] == 2 ** 64 - 1
+    t = np.array([np.longdouble(1) / 3])
+    assert eighx.Expansion.from_exact(t).to_fraction()[0] == Fraction(*t[0].as_integer_ratio())
 
 
 def test_cancellation_and_ordering():
@@ -146,6 +158,23 @@ def test_hilbert_graded_spectrum_vs_flint():
     err = normwise(lam, ref)
     print(f"eigh, Hilbert n={n} (graded spectrum): normwise error vs flint {err:.1e}")
     assert err < 2.0 ** -(bits - 4)
+
+
+def test_large_entries():
+    # eigenvalues scale exactly with 2^k A; NumPy's norm squares entries as they are, and its overflow beyond ~1e154
+    # once made every pair a cluster and recursed without end
+    bits = 106
+    A, exact = exact_standard(32)
+    for k in (600, 900):
+        lam = eighx.eigh(eighx.Expansion(np.ldexp(A.parts, k)), bits=bits)[0]
+        err = normwise(lam, [x * 2 ** k for x in exact])
+        print(f"eigh, exact standard n=32 scaled by 2^{k}: eigenvalue error {err:.1e}")
+        assert err < 2.0 ** -(bits - 4)
+    A, B, exact = exact_pencil(16, 50)
+    lam = eighx.eigh(eighx.Expansion(np.ldexp(A.parts, 700)), B, bits=bits)[0]
+    err = normwise(lam, [x * 2 ** 700 for x in exact])
+    print(f"eigh, exact pencil n=16 with A scaled by 2^700: eigenvalue error {err:.1e}")
+    assert err < 2.0 ** -(bits - 8)
 
 
 # --- generalised eigenproblems -----------------------------------------------------------------------------
@@ -260,6 +289,10 @@ def test_input_checks():
     raises(ValueError, lambda: eighx.eigh(I2, np.array([[1.0, 2], [2, 1]])), "B is not positive definite")
     raises(ValueError, lambda: eighx.eigh(I2, -I2), "B is not positive definite")
     raises(ValueError, lambda: eighx.eigh(I2, bits=0), "bits")
+    raises(ValueError, lambda: eighx.eigh(I2, maxit=0), "maxit")
+    raises(ValueError, lambda: eighx.solve(I2, [1.0, 2.0], maxit=0), "maxit")
+    raises(ValueError, lambda: eighx.eigh(I2, np.ones((2, 2))), "B is singular")
+    raises(ValueError, lambda: eighx.solve(np.ones((2, 2)), [1.0, 1.0]), "A is singular")
     raises(ValueError, lambda: eighx.solve(np.array([[1.0, 2], [2, 1]]), [1.0, 2.0]), "A is not positive definite")
     raises(ValueError, lambda: eighx.solve(I2, [1.0, 2.0, 3.0]), "rows")
     raises(ValueError, lambda: eighx.matmul(I2, np.eye(3)), "align")
