@@ -66,12 +66,15 @@ _scaled = np.frompyfunc(lambda p, q, s: (p << s) // q if s >= 0 else p // (q << 
 def asexpansion(x, L: int | None = None) -> np.ndarray:
     """Exact numbers -> expansion of shape (L, *x.shape).
 
-    Accepts float arrays and object arrays of Fraction, int, str, mpmath mpf or gmpy2 mpfr. Each value
+    Accepts float and integer arrays and object arrays of Fraction, int, str, mpmath mpf or gmpy2 mpfr. Each value
     p/q is scaled to an integer m = floor(p 2^s / q) of 53 L bits and cut into 53-bit slices, all values
     at once (as bytes, so each slice is one vectorised read); values that are finite binary fractions stop as soon as they are exact. Others, like 1/3,
     keep L parts (default 64, about 3400 bits).
     """
     x = np.asarray(x)
+    if (x.dtype.kind in "iu" and x.size and max(-int(x.min()), int(x.max())) > 2 ** 53) or \
+            (x.dtype.kind == "f" and np.finfo(x.dtype).nmant > 52):
+        x = x.astype(object)          # wider than float64 (int64 beyond 2^53, long double): peel exactly below
     if x.dtype != object:
         return np.asarray(x, dtype=np.float64)[None]
     if x.size == 0:
